@@ -1,0 +1,588 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Feed the Kraken (피드 더 크라켄)
+// ===============================================================
+//
+// Authentication:
+//   - All clients authenticate via Firebase Anonymous Auth (`request.auth != null`)
+//     before reading or writing any Firestore document.
+//   - Security Caveat (Prototype): This app currently runs without Firebase Auth
+//     custom claims or a server-side Cloud Functions authority. All authenticated
+//     (anonymous) clients share access to active rooms and history records.
+//     Before launching broadly to untrusted users, move sensitive game state
+//     (secret factions, private notices, card draws) and admin operations
+//     (room creation, history deletion) behind Cloud Functions + Admin custom claims.
+//   - PII Separation: Neither `rooms` nor `history` contains PII (no emails,
+//     phone numbers, addresses, or account credentials — only ephemeral game
+//     nicknames and random session player IDs).
+//
+// Collection: rooms
+// Document ID: {roomCode} — 6-digit numeric string (`^[0-9]{6}$`)
+// Access Patterns:
+//   - get / onSnapshot: `rooms/{roomCode}` (authenticated)
+//   - list: `rooms` ordered by `createdAt` desc, limit 15 (authenticated)
+//   - create: LOBBY initialization via `setDoc` (authenticated)
+//   - update: atomic game-state transitions via `runTransaction` (authenticated)
+//   - delete: DENIED from clients
+// Fields (all 37 required; strict schema enforced):
+//   - roomCode: string (required, immutable, `^[0-9]{6}$`, must equal document ID)
+//   - createdAt: int (required, immutable, > 0, epoch ms)
+//   - endedAt: int | null (required; null unless phase == 'GAME_OVER', else >= createdAt)
+//   - mapType: string (required, immutable after LOBBY, in ['QUICK', 'LONG'])
+//   - phase: string (required, valid GamePhase enum, monotonic transition)
+//   - round: int (required, 0..200, non-decreasing; 0 in LOBBY)
+//   - players: list<Player> (required, 0..11 in LOBBY, 5..11 after start; fixed size after start)
+//   - shipNodeId: string (required, 1..32 chars)
+//   - shipPath: list<string> (required, 1..200 items, last element == shipNodeId, non-shrinking)
+//   - usedMapActionNodes: list<string> (required, 0..50 items)
+//   - supplyLineCrossed: bool (required)
+//   - cultConversionCount: int (required, 0..10)
+//   - captainId: string (required, 0..64 chars; non-empty after LOBBY)
+//   - lieutenantId: string | null (required, 1..64 chars when non-null)
+//   - navigatorId: string | null (required, 1..64 chars when non-null)
+//   - mutinyThreshold: int (required, in [3, 4, 5])
+//   - offDutySignsCount: int (required, in [1, 2, 3])
+//   - mutinyVotes: map<string, int> (required, size <= 11)
+//   - mutinyTieCandidates: list<string> (required, size <= 11)
+//   - mutinyTieEliminatorId: string | null (required, 1..64 chars when non-null)
+//   - lastMutinyResult: MutinyResultSummary | null (required)
+//   - navDeck: list<NavigationCard> (required, size <= 25)
+//   - discardPile: list<NavigationCard> (required, size <= 25)
+//   - pendingDrawCards: list<NavigationCard> (required, size <= 4)
+//   - logbookCards: list<NavigationCard> (required, size <= 2)
+//   - activeNavCard: NavigationCard | null (required)
+//   - pendingMapAction: MapActionType | null (required)
+//   - navActionSubPhase: NavActionSubPhase | null (required)
+//   - navActionActorId: string | null (required, 1..64 chars when non-null)
+//   - telescopeCard: NavigationCard | null (required)
+//   - mermaidCards: list<NavigationCard> (required, size <= 3)
+//   - cultRitualDeck: list<CultRitualType> (required, size <= 5)
+//   - activeCultRitual: CultRitualType | null (required)
+//   - privateNotices: list<PrivateNotice> (required, size <= 50)
+//   - winner: WinnerFaction | null (required; non-null iff phase == 'GAME_OVER')
+//   - winReason: string | null (required, 1..300 chars iff phase == 'GAME_OVER', else null)
+//   - logs: list<GameLogEntry> (required, size <= 500)
+//
+// Collection: history
+// Document ID: {recordId} — `{roomCode}_{endedAt}` (`^[0-9]{6}_[0-9]{1,16}$`)
+// Access Patterns:
+//   - get / list: `history` ordered by `endedAt` desc, limit 50 (authenticated)
+//   - create: saved atomically on GAME_OVER transition (authenticated)
+//   - update: DENIED (history records are immutable once saved)
+//   - delete: allowed for authenticated clients for admin cleanup (see caveat below)
+// Fields:
+//   - id: string (required, must equal recordId)
+//   - roomCode: string (required, `^[0-9]{6}$`, must match recordId prefix)
+//   - mapType: string (required, in ['QUICK', 'LONG'])
+//   - playerCount: int (required, 5..11, must equal players.size())
+//   - rounds: int (required, 1..200)
+//   - winner: string (required, in ['SAILOR', 'PIRATE', 'CULT'])
+//   - winReason: string (required, 0..300 chars)
+//   - createdAt: int (required, > 0)
+//   - endedAt: int (required, >= createdAt)
+//   - shipPath: list<string> (optional, 1..200 items — supports replay map records)
+//   - usedMapActionNodes: list<string> (optional, 0..50 items)
+//   - players: list<HistoryPlayer> (required, 5..11 items)
+//   - logs: list<GameLogEntry> (required, 0..500 items)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // 공통 헬퍼 함수 (Standard Helper Functions)
+    // ===============================================================
+
+    // Firebase 익명 인증(또는 일반 인증) 통과 여부 확인
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // 사용자 소유 문서 확인 (향후 유저별 비공개 컬렉션 확장용)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // 생성 시 uid 위변조 방지
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // 수정 시 uid 변경 방지
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // 필수 필드 존재 여부 확인
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // 허용되지 않은 임의 필드 주입(Schema Pollution) 차단
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // 수정 불가(Immutable) 필드가 변경되지 않았는지 확인
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // 리스트 타입 및 최대 길이(DoS 방지) 검증
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // null 허용 문자열 검증 (null이거나 지정 길이 범위 내 문자열)
+    function isNullableString(val, minLen, maxLen) {
+      return val == null ||
+        (val is string && val.size() >= minLen && val.size() <= maxLen);
+    }
+
+    // 비어 있지 않은 문자열 길이 제한 검증
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // ===============================================================
+    // 도메인 열거형 및 중첩 객체 검증 함수 (Domain Sub-Validators)
+    // ===============================================================
+
+    function isValidRoomCode(code) {
+      return code is string && code.matches('^[0-9]{6}$');
+    }
+
+    function isValidMapType(mapType) {
+      return mapType in ['QUICK', 'LONG'];
+    }
+
+    function isValidFaction(faction) {
+      return faction in ['SAILOR', 'PIRATE', 'CULT_LEADER', 'CULTIST'];
+    }
+
+    function isValidWinner(winner) {
+      return winner in ['SAILOR', 'PIRATE', 'CULT'];
+    }
+
+    function isValidPhase(phase) {
+      return phase in [
+        'LOBBY',
+        'ROLE_REVEAL',
+        'APPOINT_CREW',
+        'MUTINY_VOTE',
+        'MUTINY_TIEBREAK',
+        'CAPTAIN_DRAW',
+        'LIEUTENANT_DRAW',
+        'NAVIGATOR_DECIDE',
+        'EMERGENCY_NAVIGATOR_PICK',
+        'MAP_ACTION',
+        'NAV_CARD_ACTION',
+        'CULT_RITUAL',
+        'GAME_OVER'
+      ];
+    }
+
+    function isValidMapAction(action) {
+      return action in [
+        'NONE',
+        'CABIN_SEARCH',
+        'FLOGGING',
+        'OFF_WITH_TONGUE',
+        'FEED_THE_KRAKEN'
+      ];
+    }
+
+    function isValidNavActionSubPhase(subPhase) {
+      return subPhase in [
+        'MERMAID_PICK_PLAYER',
+        'MERMAID_VIEW_CARDS',
+        'TELESCOPE_PICK_PLAYER',
+        'TELESCOPE_DECIDE'
+      ];
+    }
+
+    function isValidCultRitual(ritual) {
+      return ritual in [
+        'CONVERSION',
+        'GUN_STASH',
+        'CULT_CABIN_SEARCH'
+      ];
+    }
+
+    function isValidNavCard(card) {
+      return card is map &&
+        card.keys().hasAll(['id', 'direction', 'action']) &&
+        card.keys().hasOnly(['id', 'direction', 'action']) &&
+        isBoundedString(card.id, 1, 32) &&
+        card.direction in ['WEST', 'NORTH', 'EAST'] &&
+        card.action in [
+          'NONE',
+          'DRUNK',
+          'DISARMED',
+          'ARMED',
+          'MERMAID',
+          'TELESCOPE',
+          'CULT_UPRISING'
+        ];
+    }
+
+    function isValidLogEntry(entry) {
+      return entry is map &&
+        entry.keys().hasAll(['id', 'round', 'tone', 'message']) &&
+        entry.keys().hasOnly(['id', 'round', 'tone', 'message']) &&
+        isBoundedString(entry.id, 1, 64) &&
+        entry.round is int && entry.round >= 0 && entry.round <= 200 &&
+        entry.tone in ['info', 'sailor', 'pirate', 'cult', 'danger'] &&
+        isBoundedString(entry.message, 1, 500);
+    }
+
+    // CEL은 가변 길이 배열 반복문을 지원하지 않으므로, 전체 크기 제한(<= 500)과
+    // 시작/마지막 항목(신규 추가 항목 포함)의 엄격한 스키마를 함께 검증합니다.
+    function isValidLogsList(logs) {
+      return isValidList(logs, 500) &&
+        (logs.size() == 0 ||
+          (isValidLogEntry(logs[0]) && isValidLogEntry(logs[logs.size() - 1])));
+    }
+
+    function isValidPrivateNotice(notice) {
+      return notice is map &&
+        notice.keys().hasAll(['id', 'viewerId', 'innerTitle', 'description']) &&
+        notice.keys().hasOnly([
+          'id', 'viewerId', 'innerTitle', 'description', 'cards', 'inspectedPlayers'
+        ]) &&
+        isBoundedString(notice.id, 1, 64) &&
+        isBoundedString(notice.viewerId, 1, 64) &&
+        isBoundedString(notice.innerTitle, 1, 100) &&
+        isBoundedString(notice.description, 1, 500) &&
+        (!('cards' in notice) || isValidList(notice.cards, 5)) &&
+        (!('inspectedPlayers' in notice) || isValidList(notice.inspectedPlayers, 11));
+    }
+
+    function isValidPrivateNoticesList(notices) {
+      return isValidList(notices, 50) &&
+        (notices.size() == 0 ||
+          (isValidPrivateNotice(notices[0]) &&
+           isValidPrivateNotice(notices[notices.size() - 1])));
+    }
+
+    function isValidMutinyResult(res) {
+      return res == null || (
+        res is map &&
+        res.keys().hasAll([
+          'round', 'threshold', 'totalGuns', 'succeeded', 'votes', 'newCaptainId'
+        ]) &&
+        res.keys().hasOnly([
+          'round', 'threshold', 'totalGuns', 'succeeded', 'votes', 'newCaptainId'
+        ]) &&
+        res.round is int && res.round >= 1 && res.round <= 200 &&
+        res.threshold is int && res.threshold in [3, 4, 5] &&
+        res.totalGuns is int && res.totalGuns >= 0 && res.totalGuns <= 200 &&
+        res.succeeded is bool &&
+        isValidList(res.votes, 11) &&
+        isNullableString(res.newCaptainId, 1, 64)
+      );
+    }
+
+    // 개별 플레이어 스키마 엄격 검증 (14개 고정 필드)
+    function isValidPlayer(p) {
+      return p is map &&
+        p.keys().hasAll([
+          'id', 'name', 'isBot', 'seatIndex', 'initialFaction', 'faction',
+          'guns', 'isAlive', 'isMuted', 'isOffDuty', 'isUnconvertible',
+          'floggingReveal', 'navHistoryCount', 'hasSeenRole'
+        ]) &&
+        p.keys().hasOnly([
+          'id', 'name', 'isBot', 'seatIndex', 'initialFaction', 'faction',
+          'guns', 'isAlive', 'isMuted', 'isOffDuty', 'isUnconvertible',
+          'floggingReveal', 'navHistoryCount', 'hasSeenRole'
+        ]) &&
+        isBoundedString(p.id, 1, 64) &&
+        isBoundedString(p.name, 1, 24) &&
+        p.isBot is bool &&
+        p.seatIndex is int && p.seatIndex >= 0 && p.seatIndex <= 10 &&
+        isValidFaction(p.initialFaction) &&
+        isValidFaction(p.faction) &&
+        p.guns is int && p.guns >= 0 && p.guns <= 20 &&
+        p.isAlive is bool &&
+        p.isMuted is bool &&
+        p.isOffDuty is bool &&
+        p.isUnconvertible is bool &&
+        (p.floggingReveal == null ||
+          p.floggingReveal in ['NOT_SAILOR', 'NOT_PIRATE', 'NOT_CULT']) &&
+        p.navHistoryCount is int && p.navHistoryCount >= 0 && p.navHistoryCount <= 200 &&
+        p.hasSeenRole is bool;
+    }
+
+    // 최대 11명 플레이어 배열의 모든 원소를 개별 검증
+    function isValidPlayersList(players) {
+      return isValidList(players, 11) &&
+        (players.size() <= 0 || isValidPlayer(players[0])) &&
+        (players.size() <= 1 || isValidPlayer(players[1])) &&
+        (players.size() <= 2 || isValidPlayer(players[2])) &&
+        (players.size() <= 3 || isValidPlayer(players[3])) &&
+        (players.size() <= 4 || isValidPlayer(players[4])) &&
+        (players.size() <= 5 || isValidPlayer(players[5])) &&
+        (players.size() <= 6 || isValidPlayer(players[6])) &&
+        (players.size() <= 7 || isValidPlayer(players[7])) &&
+        (players.size() <= 8 || isValidPlayer(players[8])) &&
+        (players.size() <= 9 || isValidPlayer(players[9])) &&
+        (players.size() <= 10 || isValidPlayer(players[10]));
+    }
+
+    // 소규모 카드/의식 배열 원소 검증
+    function isValidNavCardListBounded(cards, maxSize) {
+      return isValidList(cards, maxSize) &&
+        (cards.size() == 0 ||
+          (isValidNavCard(cards[0]) && isValidNavCard(cards[cards.size() - 1])));
+    }
+
+    function isValidCultRitualDeck(deck) {
+      return isValidList(deck, 5) &&
+        (deck.size() <= 0 || isValidCultRitual(deck[0])) &&
+        (deck.size() <= 1 || isValidCultRitual(deck[1])) &&
+        (deck.size() <= 2 || isValidCultRitual(deck[2])) &&
+        (deck.size() <= 3 || isValidCultRitual(deck[3])) &&
+        (deck.size() <= 4 || isValidCultRitual(deck[4]));
+    }
+
+    // 과거 기록용 플레이어 요약 스키마 검증 (6개 고정 필드)
+    function isValidHistoryPlayer(p) {
+      return p is map &&
+        p.keys().hasAll([
+          'id', 'name', 'initialFaction', 'finalFaction', 'isAlive', 'navHistoryCount'
+        ]) &&
+        p.keys().hasOnly([
+          'id', 'name', 'initialFaction', 'finalFaction', 'isAlive', 'navHistoryCount'
+        ]) &&
+        isBoundedString(p.id, 1, 64) &&
+        isBoundedString(p.name, 1, 24) &&
+        isValidFaction(p.initialFaction) &&
+        isValidFaction(p.finalFaction) &&
+        p.isAlive is bool &&
+        p.navHistoryCount is int && p.navHistoryCount >= 0 && p.navHistoryCount <= 200;
+    }
+
+    function isValidHistoryPlayersList(players) {
+      return players is list &&
+        players.size() >= 5 &&
+        players.size() <= 11 &&
+        isValidHistoryPlayer(players[0]) &&
+        isValidHistoryPlayer(players[1]) &&
+        isValidHistoryPlayer(players[2]) &&
+        isValidHistoryPlayer(players[3]) &&
+        isValidHistoryPlayer(players[4]) &&
+        (players.size() <= 5 || isValidHistoryPlayer(players[5])) &&
+        (players.size() <= 6 || isValidHistoryPlayer(players[6])) &&
+        (players.size() <= 7 || isValidHistoryPlayer(players[7])) &&
+        (players.size() <= 8 || isValidHistoryPlayer(players[8])) &&
+        (players.size() <= 9 || isValidHistoryPlayer(players[9])) &&
+        (players.size() <= 10 || isValidHistoryPlayer(players[10]));
+    }
+
+    // ===============================================================
+    // 핵심 도메인 검증기 (Domain Validators — create & update 공통 호출)
+    // ===============================================================
+
+    function roomAllowedFields() {
+      return [
+        'roomCode', 'createdAt', 'endedAt', 'mapType', 'phase', 'round',
+        'players', 'shipNodeId', 'shipPath', 'usedMapActionNodes',
+        'supplyLineCrossed', 'cultConversionCount', 'captainId',
+        'lieutenantId', 'navigatorId', 'mutinyThreshold', 'offDutySignsCount',
+        'mutinyVotes', 'mutinyTieCandidates', 'mutinyTieEliminatorId',
+        'lastMutinyResult', 'navDeck', 'discardPile', 'pendingDrawCards',
+        'logbookCards', 'activeNavCard', 'pendingMapAction',
+        'navActionSubPhase', 'navActionActorId', 'telescopeCard',
+        'mermaidCards', 'cultRitualDeck', 'activeCultRitual',
+        'privateNotices', 'winner', 'winReason', 'logs'
+      ];
+    }
+
+    // rooms/{roomCode} 전체 상태 스키마 및 불변식 검증 (create와 update 양쪽에서 반드시 호출)
+    function isValidRoom(data, roomId) {
+      return isValidRoomCode(roomId) &&
+        hasOnlyAllowedFields(roomAllowedFields()) &&
+        hasRequiredFields(roomAllowedFields()) &&
+        data.roomCode == roomId &&
+        data.createdAt is int && data.createdAt > 0 &&
+        isValidMapType(data.mapType) &&
+        isValidPhase(data.phase) &&
+        data.round is int && data.round >= 0 && data.round <= 200 &&
+        isValidPlayersList(data.players) &&
+        (data.phase == 'LOBBY' || (data.players.size() >= 5 && data.players.size() <= 11)) &&
+        isBoundedString(data.shipNodeId, 1, 32) &&
+        data.shipPath is list &&
+        data.shipPath.size() >= 1 &&
+        data.shipPath.size() <= 200 &&
+        isBoundedString(data.shipPath[0], 1, 32) &&
+        data.shipPath[data.shipPath.size() - 1] == data.shipNodeId &&
+        isValidList(data.usedMapActionNodes, 50) &&
+        (data.usedMapActionNodes.size() == 0 ||
+          (isBoundedString(data.usedMapActionNodes[0], 1, 32) &&
+           isBoundedString(data.usedMapActionNodes[data.usedMapActionNodes.size() - 1], 1, 32))) &&
+        data.supplyLineCrossed is bool &&
+        data.cultConversionCount is int &&
+        data.cultConversionCount >= 0 && data.cultConversionCount <= 10 &&
+        data.captainId is string && data.captainId.size() <= 64 &&
+        (data.phase == 'LOBBY' || data.captainId.size() >= 1) &&
+        isNullableString(data.lieutenantId, 1, 64) &&
+        isNullableString(data.navigatorId, 1, 64) &&
+        data.mutinyThreshold is int && data.mutinyThreshold in [3, 4, 5] &&
+        data.offDutySignsCount is int && data.offDutySignsCount in [1, 2, 3] &&
+        data.mutinyVotes is map && data.mutinyVotes.size() <= 11 &&
+        isValidList(data.mutinyTieCandidates, 11) &&
+        (data.mutinyTieCandidates.size() == 0 ||
+          isBoundedString(data.mutinyTieCandidates[0], 1, 64)) &&
+        isNullableString(data.mutinyTieEliminatorId, 1, 64) &&
+        isValidMutinyResult(data.lastMutinyResult) &&
+        isValidNavCardListBounded(data.navDeck, 25) &&
+        isValidNavCardListBounded(data.discardPile, 25) &&
+        isValidNavCardListBounded(data.pendingDrawCards, 4) &&
+        isValidNavCardListBounded(data.logbookCards, 2) &&
+        (data.activeNavCard == null || isValidNavCard(data.activeNavCard)) &&
+        (data.pendingMapAction == null || isValidMapAction(data.pendingMapAction)) &&
+        (data.navActionSubPhase == null || isValidNavActionSubPhase(data.navActionSubPhase)) &&
+        isNullableString(data.navActionActorId, 1, 64) &&
+        (data.telescopeCard == null || isValidNavCard(data.telescopeCard)) &&
+        isValidNavCardListBounded(data.mermaidCards, 3) &&
+        isValidCultRitualDeck(data.cultRitualDeck) &&
+        (data.activeCultRitual == null || isValidCultRitual(data.activeCultRitual)) &&
+        isValidPrivateNoticesList(data.privateNotices) &&
+        // GAME_OVER 여부에 따른 종료 메타데이터 일관성 강제
+        (
+          (data.phase == 'GAME_OVER' &&
+            isValidWinner(data.winner) &&
+            data.endedAt is int && data.endedAt >= data.createdAt &&
+            isBoundedString(data.winReason, 1, 300)) ||
+          (data.phase != 'GAME_OVER' &&
+            data.winner == null &&
+            data.endedAt == null &&
+            data.winReason == null)
+        ) &&
+        isValidLogsList(data.logs);
+    }
+
+    // 방 최초 개설(create) 제약: 반드시 LOBBY 단계, 0라운드 상태로 시작
+    function isValidRoomCreate(data, roomId) {
+      return isValidRoom(data, roomId) &&
+        data.phase == 'LOBBY' &&
+        data.round == 0 &&
+        data.endedAt == null &&
+        data.winner == null;
+    }
+
+    // 방 상태 전이(update) 무결성 검증: 불변 필드 보호 + 역행/변조 차단
+    function isValidRoomTransition(prev, next) {
+      return areImmutableFieldsUnchanged(['roomCode', 'createdAt']) &&
+        next.round >= prev.round &&
+        next.shipPath.size() >= prev.shipPath.size() &&
+        (
+          // 1. 대기실 단계: 대기실 유지(입장/퇴장) 또는 5~11인으로 항해 시작만 허용
+          (prev.phase == 'LOBBY' && (
+            (next.phase == 'LOBBY' && next.round == 0) ||
+            (next.phase in ['ROLE_REVEAL', 'APPOINT_CREW'] &&
+              next.round == 1 &&
+              next.players.size() >= 5 &&
+              next.players.size() <= 11)
+          )) ||
+          // 2. 게임 종료 후: 결과 변조 전면 차단 (개인 비밀 알림 닫기만 허용)
+          (prev.phase == 'GAME_OVER' &&
+            next.phase == 'GAME_OVER' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['privateNotices'])) ||
+          // 3. 진행 중인 게임: LOBBY 복귀 불가, 지도 타입 및 참가자 수 고정
+          (prev.phase != 'LOBBY' &&
+            prev.phase != 'GAME_OVER' &&
+            next.phase != 'LOBBY' &&
+            next.mapType == prev.mapType &&
+            next.players.size() == prev.players.size())
+        );
+    }
+
+    // history/{recordId} 완료 게임 기록 검증
+    function isValidHistoryRecord(data, recordId) {
+      return recordId is string &&
+        recordId.matches('^[0-9]{6}_[0-9]{1,16}$') &&
+        hasOnlyAllowedFields([
+          'id', 'roomCode', 'mapType', 'playerCount', 'rounds',
+          'winner', 'winReason', 'createdAt', 'endedAt',
+          'shipPath', 'usedMapActionNodes', 'players', 'logs'
+        ]) &&
+        hasRequiredFields([
+          'id', 'roomCode', 'mapType', 'playerCount', 'rounds',
+          'winner', 'winReason', 'createdAt', 'endedAt', 'players', 'logs'
+        ]) &&
+        data.id == recordId &&
+        isValidRoomCode(data.roomCode) &&
+        recordId.split('_')[0] == data.roomCode &&
+        isValidMapType(data.mapType) &&
+        data.playerCount is int &&
+        data.playerCount >= 5 && data.playerCount <= 11 &&
+        data.rounds is int &&
+        data.rounds >= 1 && data.rounds <= 200 &&
+        isValidWinner(data.winner) &&
+        isBoundedString(data.winReason, 0, 300) &&
+        data.createdAt is int && data.createdAt > 0 &&
+        data.endedAt is int && data.endedAt >= data.createdAt &&
+        // 선택 필드: 항로 리플레이 지도용 경로 및 사용된 지도 행동 칸 (포함 시 엄격 검증)
+        (!('shipPath' in data) || (
+          data.shipPath is list &&
+          data.shipPath.size() >= 1 &&
+          data.shipPath.size() <= 200 &&
+          isBoundedString(data.shipPath[0], 1, 32) &&
+          isBoundedString(data.shipPath[data.shipPath.size() - 1], 1, 32)
+        )) &&
+        (!('usedMapActionNodes' in data) || (
+          isValidList(data.usedMapActionNodes, 50) &&
+          (data.usedMapActionNodes.size() == 0 ||
+            isBoundedString(data.usedMapActionNodes[0], 1, 32))
+        )) &&
+        isValidHistoryPlayersList(data.players) &&
+        data.players.size() == data.playerCount &&
+        isValidLogsList(data.logs);
+    }
+
+    // ===============================================================
+    // 컬렉션별 접근 규칙 (Collection Rules)
+    // ===============================================================
+
+    // 실시간 게임 방 (6자리 숫자 코드)
+    // - 읽기: 익명 인증된 플레이어·공용 보드·어드민 조회 및 최근 방 목록(orderBy createdAt desc limit 15) 허용
+    // - 생성: 반드시 LOBBY 상태의 유효한 방 스키마로만 생성 가능
+    // - 수정: create와 동일한 도메인 검증기(isValidRoom) + 상태 전이 검증(isValidRoomTransition) 강제
+    // - 삭제: 클라이언트 직접 삭제 전면 차단
+    match /rooms/{roomCode} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        isValidRoomCreate(request.resource.data, roomCode);
+      allow update: if isAuthenticated() &&
+        isValidRoom(request.resource.data, roomCode) &&
+        isValidRoomTransition(resource.data, request.resource.data);
+      allow delete: if false;
+    }
+
+    // 완료된 게임 과거 기록
+    // - 읽기: 익명 인증된 클라이언트 조회 및 목록(orderBy endedAt desc limit 50) 허용
+    // - 생성: 완료 조건(winner, 5~11인, 타임스탬프 일관성 등)을 모두 충족하는 기록만 허용
+    // - 수정: 저장 완료 후 불변(Immutable) — 일체 수정 불가
+    // - 삭제: 현재 클라이언트 익명 인증(커스텀 클레임 미사용) 환경의 어드민 정리용으로
+    //         인증된 요청에 허용.
+    //         [보안 주의] 프로덕션 확장 전에는 반드시 Firebase Auth Custom Claims
+    //         (`request.auth.token.admin == true`) 또는 Cloud Functions 전용 삭제로 제한하세요.
+    match /history/{recordId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        isValidHistoryRecord(request.resource.data, recordId);
+      allow update: if false;
+      allow delete: if isAuthenticated();
+    }
+
+    // 기본 거부 원칙 (Default Deny): 명시되지 않은 모든 컬렉션 및 하위 문서 접근 차단
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

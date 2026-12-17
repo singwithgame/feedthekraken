@@ -1,0 +1,92 @@
+@import "tailwindcss";
+
+/* 최신 웹 표준 다크 모드 설정 (Modern Web Guidance 준수) */
+:root {
+  color-scheme: dark;
+  --bg-base: #0b111a;
+  --bg-surface: #121b29;
+  --bg-elevated: #1b2738;
+  --accent-sailor: #38bdf8;
+  --accent-pirate: #f43f5e;
+  --accent-cult: #f59e0b;
+  --scrollbar-thumb: #334155;
+  --scrollbar-track: #0b111a;
+  accent-color: var(--accent-sailor);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+  *::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+html,
+body {
+  background-color: var(--bg-base);
+  color: #f1f5f9;
+  font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui,
+    Roboto, "Helvetica Neue", "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  min-height: 100dvh;
+}
+
+/* 키보드 접근성 포커스 링 */
+:where(button, a, input, select):focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+
+/* 네이티브 <dialog> 모달 스크롤 격리 및 백드롭 (Modern Web Guidance) */
+dialog:modal {
+  overscroll-behavior: contain;
+  background-color: transparent;
+  color: inherit;
+  border: none;
+  padding: 0;
+  max-width: min(92vw, 32rem);
+  max-height: 88dvh;
+  margin: auto;
+}
+
+dialog::backdrop {
+  background-color: rgba(4, 8, 15, 0.78);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes shipPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.75;
+  }
+  50% {
+    transform: scale(1.45);
+    opacity: 0.15;
+  }
+}
+
+.ship-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: shipPulse 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ship-pulse {
+    animation: none;
+  }
+}
