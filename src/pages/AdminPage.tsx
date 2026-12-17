@@ -6,7 +6,6 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
-  Cloud,
   Copy,
   ExternalLink,
   History,
@@ -34,7 +33,6 @@ import {
   createRoom,
   deleteGameHistory,
   dispatchRoomAction,
-  isFirebaseConfigured,
   listActiveRooms,
   listGameHistory,
   subscribeRoom,
@@ -265,8 +263,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     );
   }
 
-  const cloudEnabled = isFirebaseConfigured();
-
   return (
     <div className="mx-auto min-h-dvh max-w-2xl px-4 py-5">
       {/* 상단 바 */}
@@ -274,16 +270,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         <div className="flex items-center gap-2.5">
           <Anchor className="h-5 w-5 text-amber-400" aria-hidden="true" />
           <h1 className="text-base font-extrabold text-slate-100">어드민 콘솔</h1>
-          <span
-            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-              cloudEnabled
-                ? 'bg-emerald-500/15 text-emerald-300'
-                : 'bg-slate-700/70 text-slate-300'
-            }`}
-          >
-            <Cloud className="h-3 w-3" aria-hidden="true" />
-            {cloudEnabled ? 'Firebase 실시간' : '로컬 동기화'}
-          </span>
         </div>
 
         <div className="flex items-center gap-1.5">
