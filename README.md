@@ -12,6 +12,12 @@
   - 충성심 검증 중 타인 보유 총 개수 `?` 비공개 (설명서 9쪽)
   - 해적 동료 및 수색 결과는 프라이버시 쉴드 내부에서만 열람
 
+## 배포 주소 (GitHub Pages)
+- 플레이어 및 공용 보드: https://singwithgame.github.io/feedthekraken/
+- 어드민 콘솔: https://singwithgame.github.io/feedthekraken/#/admin
+
+> 정적 웹 호스팅은 **GitHub Pages**로 자동 배포되며, 실시간 멀티플레이 및 과거 기록 저장은 **Firebase (Firestore + 익명 인증)**를 사용합니다.
+
 ## 환경 설정 및 실행
 
 ```bash
